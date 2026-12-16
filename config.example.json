@@ -1,0 +1,21 @@
+{
+  "source_language": "Spanish",
+  "target_language": "Brazilian Portuguese",
+  "deck": "Español::Lectura",
+  "backend": "auto",
+  "claude_cli_model": "haiku",
+  "api_model": "claude-haiku-5-5",
+  "audio": true,
+  "voice": "",
+  "note_type": "anki-card",
+  "field_names": {
+    "sentence": "Sentence",
+    "focus": "Focus",
+    "translation": "Translation",
+    "notes": "Notes",
+    "source": "Source",
+    "audio": "Audio"
+  },
+  "tags": ["anki-card"],
+  "ui_language": "auto"
+}
