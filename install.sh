@@ -37,13 +37,13 @@ if [ ${#missing[@]} -gt 0 ]; then
   exit 1
 fi
 
-# ------------------------------------------------- 2. venv (edge-tts, anthropic)
+# ------------------------------------- 2. venv (edge-tts, anthropic, google-genai)
 say "Creating Python environment in $VENV"
 if [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -c 'import gi' 2>/dev/null; then
   rm -rf "$VENV"   # old venv without access to the system's GTK bindings
 fi
 [ -x "$VENV/bin/python" ] || python3 -m venv --system-site-packages "$VENV"
-"$VENV/bin/pip" install --quiet --upgrade edge-tts anthropic
+"$VENV/bin/pip" install --quiet --upgrade edge-tts anthropic google-genai
 
 # ------------------------------------------------------------- 3. the app
 say "Installing anki-card"
@@ -61,13 +61,24 @@ if [ ! -f "$CONFIG" ]; then
   read -rp "    Language you are learning [auto]: " src;  src=${src:-auto}
   read -rp "    Translate into [English]: " tgt;         tgt=${tgt:-English}
   read -rp "    Anki deck [Reading]: " deck;              deck=${deck:-Reading}
+  gkey=""
+  if ! command -v claude >/dev/null && [ ! -x "$BIN/claude" ]; then
+    echo "    Claude Code is not installed. You can use Google Gemini instead:"
+    echo "    get a free API key at https://aistudio.google.com/apikey"
+    read -rsp "    Paste your Gemini API key (or press Enter to skip): " gkey; echo
+  fi
   mkdir -p "$(dirname "$CONFIG")"
-  SRC="$src" TGT="$tgt" DECK="$deck" "$VENV/bin/python" - "$CONFIG" <<'PY'
+  ( umask 077
+    SRC="$src" TGT="$tgt" DECK="$deck" GKEY="$gkey" "$VENV/bin/python" - "$CONFIG" <<'PY'
 import json, os, sys
 cfg = {"source_language": os.environ["SRC"], "target_language": os.environ["TGT"],
        "deck": os.environ["DECK"]}
+if os.environ["GKEY"]:
+    cfg["backend"] = "gemini-api"
+    cfg["gemini_api_key"] = os.environ["GKEY"]
 json.dump(cfg, open(sys.argv[1], "w"), ensure_ascii=False, indent=2)
 PY
+  )
   echo "    Saved to $CONFIG (see config.example.json for every option)."
 else
   say "Keeping your existing config: $CONFIG"
@@ -103,13 +114,19 @@ fi
 
 # ------------------------------------------------------------- 6. checks
 say "Almost done"
-if command -v claude >/dev/null || [ -x "$BIN/claude" ]; then
-  echo "    Translator: Claude Code CLI (uses your Claude subscription)."
-elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-  echo "    Translator: Anthropic API (ANTHROPIC_API_KEY)."
+chmod 600 "$CONFIG"
+if grep -q '"backend": *"gemini-api"' "$CONFIG"; then
+  echo "    Translator: Google Gemini API."
+elif grep -q '"backend": *"antigravity"' "$CONFIG"; then
+  echo "    Translator: Antigravity CLI (experimental)."
+elif command -v claude >/dev/null || [ -x "$BIN/claude" ]; then
+  echo "    Translator: Claude Code (uses your Claude subscription)."
+elif grep -q '"\(gemini\|anthropic\)_api_key": *"[^"]' "$CONFIG"; then
+  echo "    Translator: API key from your config."
 else
-  warn "No translator yet: install Claude Code (https://claude.com/claude-code)"
-  echo "    or export ANTHROPIC_API_KEY in your session (e.g. in ~/.profile)."
+  warn "No translator yet. Either install Claude Code (https://claude.com/claude-code),"
+  echo "    or put a free Gemini key (https://aistudio.google.com/apikey) in $CONFIG:"
+  echo '      "backend": "gemini-api", "gemini_api_key": "YOUR-KEY"'
 fi
 addon_found=""
 for d in "$HOME/.local/share/Anki2/addons21" "$HOME/.var/app/net.ankiweb.Anki/data/Anki2/addons21"; do

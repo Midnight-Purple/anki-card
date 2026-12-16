@@ -43,9 +43,15 @@ DEFAULT_CONFIG = {
     "source_language": "auto",            # e.g. "Spanish", "Japanese" or "auto"
     "target_language": "English",         # language of the translation and notes
     "deck": "Reading",
-    "backend": "auto",                    # "auto" | "claude-cli" | "api"
+    # Translator: "auto" | "claude-cli" | "claude-api" | "gemini-api" | "antigravity"
+    "backend": "auto",
     "claude_cli_model": "haiku",          # model alias for the Claude Code CLI
-    "api_model": "claude-haiku-5-5",      # model id for the Anthropic API
+    "claude_api_model": "claude-haiku-5-5",  # model id for the Anthropic API
+    "gemini_model": "gemini-3.5-flash-lite",  # model id for the Gemini API
+    "antigravity_model": "",              # model for the Antigravity CLI; empty = its default
+    # API keys. Hotkeys don't see variables exported in ~/.bashrc, so they can live here.
+    "anthropic_api_key": "",
+    "gemini_api_key": "",
     "audio": True,
     "voice": "",                          # edge-tts voice; empty = pick from source_language
     "note_type": "anki-card",
@@ -125,7 +131,7 @@ UI = {
         "audio_busy": "generating audio…", "audio_ready": "ready · voice {}",
         "audio_fail": "⚠ audio failed: {}", "voice": "voice {}",
         "created": "✅ Card added to “{}”",
-        "no_backend": "no translator found: install Claude Code (`claude`) or set ANTHROPIC_API_KEY.",
+        "no_backend": "no translator found: install Claude Code, or put a Gemini or Anthropic API key in ~/.config/anki-card/config.json.",
     },
     "pt": {
         "title": "Novo card do Anki", "sentence": "Texto", "focus": "Foco",
@@ -144,7 +150,7 @@ UI = {
         "audio_busy": "gerando áudio…", "audio_ready": "pronto · voz {}",
         "audio_fail": "⚠ áudio falhou: {}", "voice": "voz {}",
         "created": "✅ Card criado em “{}”",
-        "no_backend": "nenhum tradutor encontrado: instale o Claude Code (`claude`) ou defina ANTHROPIC_API_KEY.",
+        "no_backend": "nenhum tradutor encontrado: instale o Claude Code ou coloque uma chave da API do Gemini ou da Anthropic em ~/.config/anki-card/config.json.",
     },
 }
 
@@ -167,7 +173,8 @@ def load_config():
 
 def save_config(cfg):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
+    fd = os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # may hold API keys
+    with os.fdopen(fd, "w") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
@@ -352,12 +359,13 @@ def translate_api(text, source, cfg, system):
     import anthropic  # installed in the app's venv by install.sh
 
     try:
-        client = anthropic.Anthropic()
+        key = cfg.get("anthropic_api_key") or None
+        client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
     except TypeError:  # no credentials found
         raise RuntimeError("no Anthropic credentials: set ANTHROPIC_API_KEY (or run `ant auth login`)")
     try:
         resp = client.messages.create(
-            model=cfg["api_model"],
+            model=cfg["claude_api_model"],
             max_tokens=2048,
             system=system,
             messages=[{"role": "user", "content": _user_prompt(text, source)}],
@@ -371,27 +379,87 @@ def translate_api(text, source, cfg, system):
         raise RuntimeError(f"Anthropic API error {e.status_code}: {e.message}")
     except anthropic.APIConnectionError:
         raise RuntimeError("could not reach the Anthropic API (network?)")
+    except TypeError:  # no credentials found when sending
+        raise RuntimeError("no Anthropic credentials: put \"anthropic_api_key\" in ~/.config/anki-card/config.json")
     if resp.stop_reason == "refusal":
         raise RuntimeError("Claude declined to translate this passage")
     return _parse(next((b.text for b in resp.content if b.type == "text"), ""))
 
 
-def has_api_credentials():
-    return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+def translate_gemini(text, source, cfg, system):
+    from google import genai  # installed in the app's venv by install.sh
+    from google.genai import errors
+
+    key = cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not key:
+        raise RuntimeError("no Gemini API key: get a free one at https://aistudio.google.com/apikey "
+                           "and put it in \"gemini_api_key\" in ~/.config/anki-card/config.json")
+    client = genai.Client(api_key=key)
+    try:
+        interaction = client.interactions.create(
+            model=cfg["gemini_model"],
+            system_instruction=system,
+            input=_user_prompt(text, source),
+            response_format={"type": "text", "mime_type": "application/json", "schema": JSON_SCHEMA},
+            store=False,
+        )
+    except (errors.APIError, Exception) as e:  # noqa: BLE001
+        msg = str(e)
+        if "API key not valid" in msg or "API_KEY_INVALID" in msg:
+            msg = "invalid Gemini API key"
+        raise RuntimeError(f"Gemini: {msg[:200]}")
+    return _parse(interaction.output_text)
+
+
+def translate_antigravity(text, source, cfg, system):
+    """Experimental: Google's Antigravity CLI (`agy`) in print mode, using its own login."""
+    exe = shutil.which("agy")
+    cmd = [exe, "--sandbox", "--disable-slash-commands", "--output-format", "json",
+           "--json-schema", json.dumps(JSON_SCHEMA), "--print-timeout", "90s"]
+    if cfg.get("antigravity_model"):
+        cmd += ["--model", cfg["antigravity_model"]]
+    cmd += ["-p", f"{system}\n\n{_user_prompt(text, source)}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                       cwd=CACHE_DIR if os.path.isdir(CACHE_DIR) else os.path.expanduser("~"))
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError((r.stderr or r.stdout or "agy returned nothing").strip()[:300])
+    if out.get("status") != "SUCCESS":
+        raise RuntimeError(f"agy: {out.get('status')} {out.get('error', '')}"[:300])
+    data = out.get("structured_output")
+    if isinstance(data, dict):
+        return {k: str(data.get(k, "")).strip() for k in ("translation", "focus", "notes")}
+    return _parse(out.get("response", ""))
+
+
+BACKENDS = {"claude-cli": translate_cli, "claude-api": translate_api, "api": translate_api,
+            "gemini-api": translate_gemini, "antigravity": translate_antigravity}
+
+
+def pick_backend(cfg):
+    """auto: Claude Code if installed, else whichever API key is configured.
+    Antigravity is never picked automatically (see the README)."""
+    backend = cfg.get("backend", "auto")
+    if backend != "auto":
+        return backend
+    if shutil.which("claude"):
+        return "claude-cli"
+    if cfg.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY"):
+        return "claude-api"
+    if cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        return "gemini-api"
+    return ""
 
 
 def translate(text, source, cfg, ui):
     system = SYSTEM_PROMPT.format(
         source="a foreign language" if cfg["source_language"] == "auto" else cfg["source_language"],
         target=cfg["target_language"])
-    backend = cfg.get("backend", "auto")
-    if backend == "auto":
-        backend = "claude-cli" if shutil.which("claude") else ("api" if has_api_credentials() else "")
-    if backend == "claude-cli":
-        return translate_cli(text, source, cfg, system)
-    if backend == "api":
-        return translate_api(text, source, cfg, system)
-    raise RuntimeError(ui["no_backend"])
+    fn = BACKENDS.get(pick_backend(cfg))
+    if not fn:
+        raise RuntimeError(ui["no_backend"])
+    return fn(text, source, cfg, system)
 
 
 def highlight(sentence, focus):
